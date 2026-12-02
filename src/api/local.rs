@@ -9,15 +9,15 @@ use crate::{
     CONFIG, http, utils,
     video::{FetchedVideo, Video},
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures_util::future::join_all;
-use regex_lite::Regex;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{io::Write, path::PathBuf};
+use tokio::task::JoinHandle;
 use url::Url;
 
 const API_BACKEND: ApiBackend = ApiBackend::Local;
@@ -63,6 +63,34 @@ pub struct Local {
     shorts_available: bool,
     streams_available: bool,
     continuation: Option<String>,
+    /// Background fetch of the visitor ID for the next player request.
+    ///
+    /// YouTube asks most player requests without a visitor ID to sign in.
+    /// Each request uses its own ID instead of reusing one YouTube may stop
+    /// trusting, and the next ID is fetched ahead of time so playback
+    /// doesn't wait for it.
+    next_visitor_data: Arc<Mutex<Option<JoinHandle<Result<String>>>>>,
+}
+
+async fn fetch_visitor_data(client: Client) -> Result<String> {
+    let url = "https://www.youtube.com/youtubei/v1/visitor_id";
+
+    let response: Value = client
+        .post(url)
+        .json(&InnertubeClient::VisionOS.get())
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)?
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+
+    response["responseContext"]["visitorData"]
+        .as_str()
+        .filter(|visitor_data| !visitor_data.is_empty())
+        .map(ToOwned::to_owned)
+        .context("YouTube's response has no visitor ID")
 }
 
 fn extract_videos_tab(value: &[Value]) -> Result<Vec<FetchedVideo>> {
@@ -351,45 +379,55 @@ impl Local {
             shorts_available: false,
             streams_available: false,
             continuation: None,
+            next_visitor_data: Arc::default(),
         })
     }
 
-    async fn get_visitor_data(&self) -> Result<String> {
-        static VISITOR_DATA: OnceLock<String> = OnceLock::new();
-        static RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r#""VISITOR_DATA":"(\S*?)""#).unwrap());
-
-        if let Some(data) = VISITOR_DATA.get() {
-            Ok(data.to_owned())
-        } else {
-            let webpage = self
-                .client
-                .get("https://www.youtube.com")
-                .send()
-                .await?
-                .text()
-                .await?;
-
-            let Some(visitor_data) = RE.captures(&webpage).and_then(|c| c.get(1)) else {
-                return Err(anyhow::anyhow!("Couldn't extract visitor data"));
-            };
-
-            let _ = VISITOR_DATA.set(visitor_data.as_str().to_owned());
-
-            Ok(VISITOR_DATA.get().unwrap().clone())
-        }
+    fn lock_next_visitor_data(&self) -> MutexGuard<'_, Option<JoinHandle<Result<String>>>> {
+        self.next_visitor_data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub async fn post_player(&self, video_id: &str) -> Result<Value> {
+    /// Returns an unused visitor ID and, if that succeeds, starts fetching the
+    /// next one.
+    async fn take_visitor_data(&self) -> Result<String> {
+        let pending = self.lock_next_visitor_data().take();
+
+        let visitor_data = match pending {
+            // A fetch that's still running is recent, so its result is used as is.
+            Some(handle) if !handle.is_finished() => {
+                handle.await.unwrap_or_else(|error| Err(error.into()))
+            }
+            // A finished fetch may have run long ago. Its ID is still fine to use,
+            // but its error may no longer apply, so a failed one is fetched again.
+            Some(handle) => match handle.await {
+                Ok(Ok(visitor_data)) => Ok(visitor_data),
+                _ => fetch_visitor_data(self.client.clone()).await,
+            },
+            None => fetch_visitor_data(self.client.clone()).await,
+        };
+
+        // After a failure, the next playback fetches on the spot instead of
+        // waiting for a background fetch that is likely to fail too.
+        if visitor_data.is_ok() {
+            self.lock_next_visitor_data()
+                .get_or_insert_with(|| tokio::spawn(fetch_visitor_data(self.client.clone())));
+        }
+
+        visitor_data
+    }
+
+    async fn post_player(&self, video_id: &str, visitor_data: Option<&str>) -> Result<Value> {
         let url = "https://www.youtube.com/youtubei/v1/player";
 
         let mut data = InnertubeClient::VisionOS.get();
-        let map = data.as_object_mut().unwrap();
-        map.insert(String::from("videoId"), Value::String(video_id.to_owned()));
+        data["videoId"] = Value::from(video_id);
 
         let mut request = self.client.post(url);
 
-        if let Ok(visitor_data) = self.get_visitor_data().await {
+        if let Some(visitor_data) = visitor_data {
+            data["context"]["client"]["visitorData"] = Value::from(visitor_data);
             request = request.header("X-Goog-Visitor-Id", visitor_data);
         }
 
@@ -719,7 +757,10 @@ impl Api for Local {
     }
 
     async fn get_video_formats(&self, video_id: &str) -> Result<VideoInfo> {
-        let response = self.post_player(video_id).await?;
+        let visitor_data = self.take_visitor_data().await;
+        let response = self
+            .post_player(video_id, visitor_data.as_deref().ok())
+            .await?;
 
         let formats = response["streamingData"]
             .get("formats")
@@ -734,12 +775,15 @@ impl Api for Local {
             let reason = response["playabilityStatus"]["reason"]
                 .as_str()
                 .unwrap_or_default();
-            let reason = match reason {
-                "Sign in to confirm you’re not a bot" => {
-                    "YouTube is temporarily requiring sign-in for video requests from your network. Try again later, or use a proxy or VPN."
-                }
-
-                reason => reason,
+            let reason = match (reason, &visitor_data) {
+                ("Sign in to confirm you’re not a bot", Err(error)) => format!(
+                    "YouTube requires sign-in, likely because getting a visitor ID failed: {}",
+                    error.root_cause()
+                ),
+                ("Sign in to confirm you’re not a bot", Ok(_)) => String::from(
+                    "YouTube is temporarily requiring sign-in for video requests from your network. Try again later, or use a proxy or VPN.",
+                ),
+                (reason, _) => reason.to_owned(),
             };
 
             anyhow::bail!("Stream formats are not available: {reason}")
