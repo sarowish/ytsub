@@ -63,6 +63,7 @@ rusqlite = { version = "0.40.2", features = ["backup", "bundled", "fallible_uint
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [features]
 bundled_sqlite = ["rusqlite/bundled"]

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Reduce UI stalls while refreshing by using SQLite's write-ahead logging for the database.
 - Speed up refreshing with the Local API by requesting smaller responses.
+- Avoid slow refreshes with the Local API when YouTube takes long to respond to a request, by sending it a second time.
 
 ### Fixed
 - Fix "Sign in to confirm you're not a bot" errors with the Local API, caused by YouTube's larger homepage response headers breaking the visitor ID fetch.

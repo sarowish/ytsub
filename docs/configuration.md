@@ -86,7 +86,7 @@ It is advisable to add only the parts you want to change instead of checking in 
   instance yourself.
 - `local_concurrency` also limits how many original titles are fetched at the
   same time for new videos, which always happens through the Local API. Titles
-  are counted separately from channels, so there can be up to twice as many
+  are counted separately from channels, so there can be about twice as many
   requests at once.
 - The options from `subtitle_languages` to `chapters` only apply when playing
   stream formats (`play_from_formats` command).
