@@ -382,7 +382,9 @@ fn handle_event(event: ClientRequest, app: &mut App) {
             }
         }
         ClientRequest::UpdateTitle(video_id, title) => {
-            if database::update_title(&app.conn, &video_id, &title).is_ok() && app.load_videos(true)
+            if database::update_title(&app.conn, &video_id, &title).is_ok()
+                && app.tabs.get_video_by_id(&video_id).is_some()
+                && app.load_videos(true)
             {
                 app.on_change_video();
             }

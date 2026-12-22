@@ -190,12 +190,41 @@ impl App {
     }
 
     pub fn add_tabs(&mut self, mut channel_feed: ChannelFeed) {
-        self.add_videos(&mut channel_feed, ChannelTab::Videos);
-        self.add_videos(&mut channel_feed, ChannelTab::Shorts);
-        self.add_videos(&mut channel_feed, ChannelTab::Streams);
+        let change = self
+            .add_videos(&mut channel_feed, ChannelTab::Videos)
+            .max(self.add_videos(&mut channel_feed, ChannelTab::Shorts))
+            .max(self.add_videos(&mut channel_feed, ChannelTab::Streams));
+
+        if change == VideosChange::None {
+            return;
+        }
+
+        let channel_id = channel_feed.channel_id.as_ref().unwrap();
+
+        if change == VideosChange::Added {
+            if self.channels.find_by_id(channel_id).is_none() {
+                self.channels_with_new_videos.insert(channel_id.clone());
+                return;
+            }
+
+            if self.move_channel_to_top(channel_id) {
+                self.on_change_channel();
+                return;
+            }
+        }
+
+        if !self.is_showing_videos_of(channel_id) {
+            return;
+        }
+
+        if change == VideosChange::Added {
+            self.reload_videos();
+        } else if self.load_videos(true) {
+            self.on_change_video();
+        }
     }
 
-    fn add_videos(&mut self, channel_feed: &mut ChannelFeed, tab: ChannelTab) {
+    fn add_videos(&mut self, channel_feed: &mut ChannelFeed, tab: ChannelTab) -> VideosChange {
         let videos = match tab {
             ChannelTab::Videos => &mut channel_feed.videos,
             ChannelTab::Shorts => &mut channel_feed.shorts,
@@ -203,7 +232,7 @@ impl App {
         };
 
         if videos.is_empty() {
-            return;
+            return VideosChange::None;
         }
 
         let channel_id = channel_feed.channel_id.as_ref().unwrap();
@@ -213,7 +242,7 @@ impl App {
                 Ok(videos) => videos,
                 Err(e) => {
                     self.set_error_message(&e.to_string());
-                    return;
+                    return VideosChange::None;
                 }
             };
 
@@ -253,26 +282,28 @@ impl App {
             .collect::<Vec<Video>>();
 
         if videos.is_empty() {
-            return;
+            return VideosChange::None;
         }
 
         if let Err(e) = database::add_videos(&self.conn, channel_id, &videos, tab) {
             self.set_error_message(&e.to_string());
-            return;
+            return VideosChange::None;
         }
 
         if added_new_video {
-            if self.channels.find_by_id(channel_id).is_some() {
-                if self.move_channel_to_top(channel_id) {
-                    self.on_change_channel();
-                } else {
-                    self.reload_videos();
-                }
-            } else {
-                self.channels_with_new_videos.insert(channel_id.clone());
-            }
-        } else if !videos.is_empty() && self.load_videos(true) {
-            self.on_change_video();
+            VideosChange::Added
+        } else {
+            VideosChange::Updated
+        }
+    }
+
+    /// Checks whether the current view can contain videos of the channel.
+    fn is_showing_videos_of(&self, channel_id: &str) -> bool {
+        match self.mode {
+            Mode::Subscriptions => self
+                .get_current_channel()
+                .is_some_and(|channel| channel.channel_id == channel_id),
+            Mode::LatestVideos => true,
         }
     }
 
@@ -741,6 +772,8 @@ impl App {
     }
 
     pub fn reload_videos(&mut self) {
+        let previous_video_id = self.get_current_video().map(|video| video.id().to_owned());
+
         let Some(tab) = self.tabs.get_mut_selected() else {
             if self.load_videos(true) {
                 self.on_change_video();
@@ -792,7 +825,9 @@ impl App {
             }
         }
 
-        self.on_change_video();
+        if previous_video_id.as_deref() != self.get_current_video().map(|video| video.id()) {
+            self.on_change_video();
+        }
     }
 
     pub fn on_change_channel(&mut self) {
@@ -1390,6 +1425,15 @@ impl App {
     }
 }
 
+/// How a channel's saved videos changed. When its tabs changed in different ways,
+/// the greatest one counts.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum VideosChange {
+    None,
+    Updated,
+    Added,
+}
+
 #[derive(Default)]
 pub enum Selected {
     #[default]
@@ -1515,7 +1559,7 @@ impl Tabs {
             .map(|tab| &mut tab.videos)
     }
 
-    fn get_video_by_id(&self, video_id: &str) -> Option<&VideoListItem> {
+    pub fn get_video_by_id(&self, video_id: &str) -> Option<&VideoListItem> {
         self.items.iter().find_map(|tab| {
             tab.videos
                 .list()
@@ -1617,6 +1661,35 @@ mod tests {
         handle_event(ClientRequest::UpdateChannel(feed), &mut app);
 
         assert!(app.get_current_video().is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn changes_in_the_current_view_are_shown() -> Result<()> {
+        let (mut app, _io_rx) = test_app()?;
+        let feed_of_other_channel = |video_id| ChannelFeed {
+            channel_id: Some("other-channel".to_owned()),
+            ..test_feed(vec![test_video(video_id)])
+        };
+
+        let feed = test_feed(vec![test_video("a")]);
+        handle_event(ClientRequest::AddChannel(feed), &mut app);
+        let feed = test_feed(vec![test_video("b"), test_video("a")]);
+        handle_event(ClientRequest::UpdateChannel(feed), &mut app);
+        assert!(app.tabs.get_video_by_id("b").is_some());
+
+        let feed = feed_of_other_channel("c");
+        handle_event(ClientRequest::AddChannel(feed), &mut app);
+        app.set_mode_latest_videos();
+        let feed = feed_of_other_channel("d");
+        handle_event(ClientRequest::UpdateChannel(feed), &mut app);
+        assert!(app.tabs.get_video_by_id("d").is_some());
+
+        let title = "Corrected title".to_owned();
+        handle_event(ClientRequest::UpdateTitle("d".to_owned(), title), &mut app);
+        let video = app.tabs.get_video_by_id("d").unwrap();
+        assert_eq!(video.title, "Corrected title");
 
         Ok(())
     }
