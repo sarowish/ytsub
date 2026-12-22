@@ -85,6 +85,12 @@ pub enum ClientRequest {
     AddChannel(ChannelFeed),
     CheckChannel(String, Sender<bool>),
     FinalizeImport(bool),
+    FinishChannelRefresh {
+        channel_id: String,
+        feed: ChannelFeed,
+        /// Receives whether all of the channel's videos were saved.
+        saved: Sender<bool>,
+    },
     UpdateChannel(ChannelFeed),
     RefreshFinished {
         start: Instant,

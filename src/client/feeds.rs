@@ -6,7 +6,7 @@ use crate::{
     emit_msg,
 };
 use anyhow::Result;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::try_join_all};
 use std::{collections::HashSet, time::Instant};
 use tokio::sync::oneshot;
 
@@ -104,12 +104,12 @@ pub async fn import_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) -
 
 pub async fn refresh_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) -> Result<()> {
     let start = Instant::now();
-    let (mut count, total) = (0, channel_ids.len());
+    let (mut fetched, total) = (0, channel_ids.len());
 
     if total == 1 {
         emit_msg!(perm, "Refreshing channel");
     } else {
-        emit_msg!(perm, format!("Refreshing channels: {count}/{total}"));
+        emit_msg!(perm, format!("Refreshing channels: {fetched}/{total}"));
     }
 
     let streams = futures_util::stream::iter(channel_ids).map(|id| {
@@ -133,18 +133,29 @@ pub async fn refresh_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) 
     });
 
     let mut buffered = streams.buffer_unordered(num_cpus::get());
+    let mut saves = Vec::with_capacity(total);
 
     while let Some(Ok((feed, id))) = buffered.next().await {
         match feed {
             Ok(feed) => {
-                TX.send(ClientRequest::SetRefreshState(id, RefreshState::Completed))?;
-                TX.send(ClientRequest::UpdateChannel(feed))?;
-                count += 1;
-                emit_msg!(perm, format!("Refreshing channels: {count}/{total}"));
+                let (tx, rx) = oneshot::channel();
+                TX.send(ClientRequest::FinishChannelRefresh {
+                    channel_id: id,
+                    feed,
+                    saved: tx,
+                })?;
+                saves.push(rx);
+                fetched += 1;
+                emit_msg!(perm, format!("Refreshing channels: {fetched}/{total}"));
             }
             Err(_) => TX.send(ClientRequest::SetRefreshState(id, RefreshState::Failed))?,
         }
     }
+
+    // Waiting for the saves only now lets the remaining channels be fetched in the
+    // meantime.
+    let saves = try_join_all(saves).await?;
+    let count = saves.into_iter().filter(|saved| *saved).count();
 
     TX.send(ClientRequest::RefreshFinished {
         start,

@@ -171,10 +171,11 @@ impl App {
     }
 
     pub fn add_channel(&mut self, channel_feed: ChannelFeed) {
+        let channel_id = channel_feed.channel_id.clone().unwrap();
         let channel = Channel::new(
-            channel_feed.channel_id.clone().unwrap(),
+            channel_id.clone(),
             channel_feed.channel_title.clone().unwrap(),
-            crate::utils::now().ok(),
+            None,
         );
 
         if let Err(e) = database::create_channel(&self.conn, &channel) {
@@ -186,24 +187,53 @@ impl App {
             self.on_change_channel();
         }
 
-        self.add_tabs(channel_feed);
+        self.finish_channel_refresh(&channel_id, channel_feed);
     }
 
-    pub fn add_tabs(&mut self, mut channel_feed: ChannelFeed) {
-        let change = self
-            .add_videos(&mut channel_feed, ChannelTab::Videos)
-            .max(self.add_videos(&mut channel_feed, ChannelTab::Shorts))
-            .max(self.add_videos(&mut channel_feed, ChannelTab::Streams));
+    /// Saves the videos fetched for a channel, then marks the channel as refreshed, or
+    /// as failed if any of them couldn't be saved. Returns whether all of them were
+    /// saved.
+    pub fn finish_channel_refresh(&mut self, channel_id: &str, channel_feed: ChannelFeed) -> bool {
+        let saved = self.add_tabs(channel_feed);
 
-        if change == VideosChange::None {
-            return;
+        let refresh_state = if saved {
+            RefreshState::Completed
+        } else {
+            RefreshState::Failed
+        };
+        self.set_channel_refresh_state(channel_id, refresh_state);
+
+        saved
+    }
+
+    /// Saves the videos in the feed and shows them. Returns whether all of them were
+    /// saved.
+    pub fn add_tabs(&mut self, mut channel_feed: ChannelFeed) -> bool {
+        let mut change = VideosChange::None;
+        let mut all_saved = true;
+
+        for tab in [ChannelTab::Videos, ChannelTab::Shorts, ChannelTab::Streams] {
+            match self.add_videos(&mut channel_feed, tab) {
+                Ok(tab_change) => change = change.max(tab_change),
+                Err(e) => {
+                    self.set_error_message(&e.to_string());
+                    all_saved = false;
+                }
+            }
         }
 
-        let channel_id = channel_feed.channel_id.as_ref().unwrap();
+        if change != VideosChange::None {
+            self.show_changed_videos(channel_feed.channel_id.as_ref().unwrap(), change);
+        }
 
+        all_saved
+    }
+
+    /// Updates the lists after a channel's saved videos changed.
+    fn show_changed_videos(&mut self, channel_id: &str, change: VideosChange) {
         if change == VideosChange::Added {
             if self.channels.find_by_id(channel_id).is_none() {
-                self.channels_with_new_videos.insert(channel_id.clone());
+                self.channels_with_new_videos.insert(channel_id.to_owned());
                 return;
             }
 
@@ -224,7 +254,11 @@ impl App {
         }
     }
 
-    fn add_videos(&mut self, channel_feed: &mut ChannelFeed, tab: ChannelTab) -> VideosChange {
+    fn add_videos(
+        &mut self,
+        channel_feed: &mut ChannelFeed,
+        tab: ChannelTab,
+    ) -> Result<VideosChange> {
         let videos = match tab {
             ChannelTab::Videos => &mut channel_feed.videos,
             ChannelTab::Shorts => &mut channel_feed.shorts,
@@ -232,19 +266,11 @@ impl App {
         };
 
         if videos.is_empty() {
-            return VideosChange::None;
+            return Ok(VideosChange::None);
         }
 
         let channel_id = channel_feed.channel_id.as_ref().unwrap();
-
-        let present_videos: Vec<VideoListItem> =
-            match database::get_videos(&self.conn, channel_id, tab) {
-                Ok(videos) => videos,
-                Err(e) => {
-                    self.set_error_message(&e.to_string());
-                    return VideosChange::None;
-                }
-            };
+        let present_videos = database::get_videos(&self.conn, channel_id, tab)?;
 
         // Videos sharing the same published text has the same unix time. Because of this, to
         // preserve a new video's order relative to the other videos sharing the same published
@@ -282,19 +308,16 @@ impl App {
             .collect::<Vec<Video>>();
 
         if videos.is_empty() {
-            return VideosChange::None;
+            return Ok(VideosChange::None);
         }
 
-        if let Err(e) = database::add_videos(&self.conn, channel_id, &videos, tab) {
-            self.set_error_message(&e.to_string());
-            return VideosChange::None;
-        }
+        database::add_videos(&self.conn, channel_id, &videos, tab)?;
 
-        if added_new_video {
+        Ok(if added_new_video {
             VideosChange::Added
         } else {
             VideosChange::Updated
-        }
+        })
     }
 
     /// Checks whether the current view can contain videos of the channel.
@@ -1604,7 +1627,7 @@ mod tests {
     use crate::{
         IoEvent,
         api::ChannelFeed,
-        channel::HideVideos,
+        channel::{ChannelTab, HideVideos, RefreshState},
         client::ClientRequest,
         database, handle_event,
         list::ListItem,
@@ -1612,7 +1635,10 @@ mod tests {
     };
     use anyhow::Result;
     use std::path::Path;
-    use tokio::sync::mpsc::{self, UnboundedReceiver};
+    use tokio::sync::{
+        mpsc::{self, UnboundedReceiver},
+        oneshot,
+    };
 
     const CHANNEL_ID: &str = "test-channel";
 
@@ -1644,6 +1670,23 @@ mod tests {
             videos,
             ..Default::default()
         }
+    }
+
+    /// A feed with one video in each tab, named after the tab.
+    fn test_feed_with_all_tabs() -> ChannelFeed {
+        ChannelFeed {
+            shorts: vec![test_video("short")],
+            live_streams: vec![test_video("stream")],
+            ..test_feed(vec![test_video("video")])
+        }
+    }
+
+    fn is_saved(app: &App, tab: ChannelTab) -> Result<bool> {
+        Ok(!database::get_videos(&app.conn, CHANNEL_ID, tab)?.is_empty())
+    }
+
+    fn saved_refresh_time(app: &App) -> Result<Option<u64>> {
+        Ok(database::get_channels(&app.conn, &[])?[0].last_refreshed)
     }
 
     #[test]
@@ -1690,6 +1733,65 @@ mod tests {
         handle_event(ClientRequest::UpdateTitle("d".to_owned(), title), &mut app);
         let video = app.tabs.get_video_by_id("d").unwrap();
         assert_eq!(video.title, "Corrected title");
+
+        Ok(())
+    }
+
+    #[test]
+    fn channels_are_refreshed_only_when_all_their_videos_are_saved() -> Result<()> {
+        let (mut app, mut io_rx) = test_app()?;
+        let is_failed =
+            |app: &App| matches!(app.channels.items()[0].refresh_state, RefreshState::Failed);
+
+        app.conn.execute_batch(
+            "
+            CREATE TRIGGER reject_shorts BEFORE INSERT ON videos WHEN NEW.video_id = 'short'
+            BEGIN SELECT RAISE(ABORT, 'rejected'); END
+            ",
+        )?;
+
+        handle_event(
+            ClientRequest::AddChannel(test_feed_with_all_tabs()),
+            &mut app,
+        );
+        assert!(is_failed(&app));
+        assert_eq!(saved_refresh_time(&app)?, None);
+        assert!(is_saved(&app, ChannelTab::Videos)?);
+        assert!(!is_saved(&app, ChannelTab::Shorts)?);
+        assert!(is_saved(&app, ChannelTab::Streams)?);
+
+        let finish_refresh = |app: &mut App| {
+            let (saved, mut reply) = oneshot::channel();
+            let request = ClientRequest::FinishChannelRefresh {
+                channel_id: CHANNEL_ID.to_owned(),
+                feed: test_feed_with_all_tabs(),
+                saved,
+            };
+            handle_event(request, app);
+            reply.try_recv()
+        };
+
+        assert!(!finish_refresh(&mut app)?);
+        assert!(is_failed(&app));
+        assert_eq!(saved_refresh_time(&app)?, None);
+
+        app.conn.execute_batch("DROP TRIGGER reject_shorts")?;
+
+        // Loading more videos doesn't refresh the channel, so it still has to be
+        // retried.
+        handle_event(
+            ClientRequest::UpdateChannel(test_feed_with_all_tabs()),
+            &mut app,
+        );
+        app.refresh_failed_channels();
+        let mut requests = std::iter::from_fn(|| io_rx.try_recv().ok());
+        assert!(requests.any(
+            |request| matches!(request, IoEvent::RefreshChannels(ids) if ids == [CHANNEL_ID])
+        ));
+
+        assert!(finish_refresh(&mut app)?);
+        assert!(!is_failed(&app));
+        assert!(saved_refresh_time(&app)?.is_some());
 
         Ok(())
     }

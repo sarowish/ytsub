@@ -580,9 +580,9 @@ fn apply_up_migration(conn: &mut Connection, current_user_version: u8) -> Result
 
 pub fn create_channel(conn: &Connection, channel: &Channel) -> Result<()> {
     conn.execute(
-        "INSERT INTO channels (channel_id, channel_name, last_refreshed)
-        VALUES (?1, ?2, ?3)",
-        params![channel.channel_id, channel.channel_name, utils::now().ok()],
+        "INSERT INTO channels (channel_id, channel_name)
+        VALUES (?1, ?2)",
+        params![channel.channel_id, channel.channel_name],
     )?;
 
     Ok(())

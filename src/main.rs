@@ -362,7 +362,16 @@ fn handle_event(event: ClientRequest, app: &mut App) {
                     .update_each(|item| item.sub_state = RefreshState::Completed);
             }
         }
-        ClientRequest::UpdateChannel(feed) => app.add_tabs(feed),
+        ClientRequest::FinishChannelRefresh {
+            channel_id,
+            feed,
+            saved,
+        } => {
+            let _ = saved.send(app.finish_channel_refresh(&channel_id, feed));
+        }
+        ClientRequest::UpdateChannel(feed) => {
+            app.add_tabs(feed);
+        }
         ClientRequest::RefreshFinished {
             start,
             count,
