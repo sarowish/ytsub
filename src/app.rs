@@ -1297,7 +1297,7 @@ impl App {
             let should_refresh = if filter_failed {
                 matches!(channel.refresh_state, RefreshState::Failed)
             } else {
-                !matches!(
+                !channel.is_being_refreshed() && !matches!(
                     channel.last_refreshed,
                     Some(time) if utils::time_passed(time).is_ok_and(|t| t < CONFIG.refresh_threshold)
                 )
@@ -1313,10 +1313,19 @@ impl App {
     }
 
     pub fn refresh_channel(&mut self) {
-        if let Some(current_channel) = self.get_current_channel() {
-            let channel_id = current_channel.channel_id.clone();
-            self.dispatch(IoEvent::RefreshChannels(vec![channel_id]));
+        let Some(current_channel) = self.get_current_channel() else {
+            return;
+        };
+
+        if current_channel.is_being_refreshed() {
+            self.set_warning_message("The channel is already being refreshed");
+            return;
         }
+
+        let channel_id = current_channel.channel_id.clone();
+        self.channels
+            .update_item(&channel_id, Channel::set_to_be_refreshed);
+        self.dispatch(IoEvent::RefreshChannels(vec![channel_id]));
     }
 
     pub fn refresh_channels(&mut self) {
@@ -1326,10 +1335,17 @@ impl App {
 
         let ids = self.get_channels_for_refreshing(false);
 
-        if ids.is_empty() {
-            self.set_warning_message("All the channels have been recently refreshed");
-        } else {
+        if !ids.is_empty() {
             self.dispatch(IoEvent::RefreshChannels(ids));
+        } else if self
+            .channels
+            .items()
+            .iter()
+            .any(Channel::is_being_refreshed)
+        {
+            self.set_warning_message("The channels are already being refreshed");
+        } else {
+            self.set_warning_message("All the channels have been recently refreshed");
         }
     }
 
@@ -1674,7 +1690,7 @@ mod tests {
     use crate::{
         IoEvent,
         api::ChannelFeed,
-        channel::{ChannelTab, HideVideos, RefreshState},
+        channel::{Channel, ChannelTab, HideVideos, RefreshState},
         client::ClientRequest,
         database, handle_event, import,
         list::ListItem,
@@ -1928,6 +1944,51 @@ mod tests {
         }
 
         assert_eq!(listed_ids(&app), ["bad"]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn channels_being_refreshed_are_not_refreshed_again() -> Result<()> {
+        let (mut app, mut io_rx) = test_app()?;
+        let mut requested_ids = || {
+            std::iter::from_fn(|| io_rx.try_recv().ok())
+                .filter_map(|request| match request {
+                    IoEvent::RefreshChannels(ids) => Some(ids),
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let set_state = |app: &mut App, channel_id: &str, state| {
+            handle_event(
+                ClientRequest::SetRefreshState(channel_id.to_owned(), state),
+                app,
+            );
+        };
+
+        for id in ["a", "b"] {
+            let channel = Channel::new(id.to_owned(), id.to_owned(), None);
+            database::create_channel(&app.conn, &channel)?;
+        }
+        app.load_channels();
+
+        app.refresh_channel();
+        assert_eq!(requested_ids(), ["a"]);
+
+        // "a" is still waiting.
+        app.refresh_channels();
+        assert_eq!(requested_ids(), ["b"]);
+
+        set_state(&mut app, "a", RefreshState::Refreshing);
+        app.refresh_channel();
+        app.refresh_channels();
+        assert!(requested_ids().is_empty());
+
+        set_state(&mut app, "a", RefreshState::Failed);
+        app.refresh_failed_channels();
+        app.refresh_failed_channels();
+        assert_eq!(requested_ids(), ["a"]);
 
         Ok(())
     }

@@ -93,6 +93,14 @@ impl Channel {
     pub const fn set_to_be_refreshed(&mut self) {
         self.refresh_state = RefreshState::ToBeRefreshed;
     }
+
+    /// Checks whether a refresh of the channel is waiting or running.
+    pub const fn is_being_refreshed(&self) -> bool {
+        matches!(
+            self.refresh_state,
+            RefreshState::ToBeRefreshed | RefreshState::Refreshing
+        )
+    }
 }
 
 impl ListItem for Channel {
