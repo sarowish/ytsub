@@ -13,7 +13,7 @@ use std::{
 };
 use url::Url;
 
-const LATEST_USER_VERSION: u8 = 4;
+const LATEST_USER_VERSION: u8 = 5;
 const MIN_DOWNGRADE_USER_VERSION: u8 = 1;
 
 fn user_version(conn: &Connection) -> Result<u8> {
@@ -263,6 +263,10 @@ fn apply_down_migrations(
 
 fn apply_down_migration(tx: &Transaction<'_>, current_version: u8) -> Result<()> {
     match current_version {
+        5 => {
+            tx.execute("DROP INDEX videos_channel_tab_published", [])?;
+            tx.execute("DROP INDEX videos_tab_published", [])?;
+        }
         4 => {
             tx.execute("CREATE TABLE watched (video_id TEXT PRIMARY KEY)", [])?;
             tx.execute(
@@ -550,6 +554,24 @@ fn apply_up_migration(conn: &mut Connection, current_user_version: u8) -> Result
 
             tx.commit()?;
         }
+        4 => {
+            let tx = conn.transaction()?;
+
+            tx.execute(
+                "CREATE INDEX videos_channel_tab_published
+                ON videos (channel_id, tab, published DESC)",
+                [],
+            )?;
+            tx.execute(
+                "CREATE INDEX videos_tab_published
+                ON videos (tab, published DESC)",
+                [],
+            )?;
+
+            tx.pragma_update(None, "user_version", 5)?;
+
+            tx.commit()?;
+        }
         _ => unreachable!(),
     }
 
@@ -667,7 +689,7 @@ fn build_bulk_stmt(
             JOIN tag_relations ON tag_relations.channel_id = channels.channel_id
             LEFT JOIN video_state ON video_state.video_id = videos.video_id
             WHERE tag_relations.tag_name IN ({values_string}) AND videos.tab=?1
-            ORDER BY videos.published DESC
+            ORDER BY videos.published DESC, videos.rowid
             LIMIT 100
             "
         ),
@@ -779,7 +801,7 @@ pub fn get_videos(
         FROM videos
         LEFT JOIN video_state ON video_state.video_id = videos.video_id
         WHERE videos.channel_id=?1 AND videos.tab=?2
-        ORDER BY videos.published DESC
+        ORDER BY videos.published DESC, videos.rowid
         ",
     )?;
     let mut videos = Vec::new();
@@ -827,7 +849,7 @@ pub fn get_latest_videos(
             JOIN channels ON channels.channel_id = videos.channel_id
             LEFT JOIN video_state ON video_state.video_id = videos.video_id
             WHERE videos.tab=?1
-            ORDER BY videos.published DESC
+            ORDER BY videos.published DESC, videos.rowid
             LIMIT 100
             ",
         )?;
@@ -996,8 +1018,13 @@ pub fn update_channels_of_tag(
 #[cfg(test)]
 mod tests {
     use super::{
-        DowngradeOutcome, LATEST_USER_VERSION, apply_up_migration, backup_db, downgrade_database,
-        get_channels, open_db, reserve_backup_paths, user_version,
+        DowngradeOutcome, LATEST_USER_VERSION, add_videos, apply_up_migration, backup_db,
+        create_tag, downgrade_database, get_channels, get_latest_videos, get_videos, open_db,
+        reserve_backup_paths, update_channels_of_tag, user_version,
+    };
+    use crate::{
+        channel::ChannelTab,
+        video::{Video, VideoListItem},
     };
     use anyhow::Result;
     use rusqlite::{Connection, types::FromSql};
@@ -1073,7 +1100,11 @@ mod tests {
     }
 
     fn create_schema_four_database(path: &Path) -> Result<()> {
-        let conn = open_db(path)?;
+        let mut conn = Connection::open(path)?;
+
+        for version in 0..4 {
+            apply_up_migration(&mut conn, version)?;
+        }
 
         conn.execute(
             "
@@ -1100,6 +1131,13 @@ mod tests {
             ",
             [VIDEO_ID, UNWATCHED_VIDEO_ID],
         )?;
+
+        Ok(())
+    }
+
+    fn create_schema_five_database(path: &Path) -> Result<()> {
+        create_schema_four_database(path)?;
+        apply_up_migration(&mut Connection::open(path)?, 4)?;
 
         Ok(())
     }
@@ -1332,6 +1370,48 @@ mod tests {
     }
 
     #[test]
+    fn videos_published_at_the_same_time_keep_their_order() -> Result<()> {
+        let directory = tempdir()?;
+        let conn = open_db(&directory.path().join("videos.db"))?;
+
+        let channels = ["first-channel", "second-channel"].map(String::from);
+        for channel_id in &channels {
+            add_test_channel(&conn, channel_id)?;
+        }
+        create_tag(&conn, "tag")?;
+        update_channels_of_tag(&conn, "tag", &channels)?;
+
+        for (channel_id, video_ids) in [
+            ("first-channel", ["a", "b"]),
+            ("second-channel", ["c", "d"]),
+            ("first-channel", ["e", "f"]),
+        ] {
+            let videos = video_ids.map(|video_id| Video {
+                video_id: video_id.to_string(),
+                title: String::new(),
+                published: 0,
+                length: None,
+                members_only: false,
+            });
+            add_videos(&conn, channel_id, &videos, ChannelTab::Videos)?;
+        }
+
+        let ids = |videos: Vec<VideoListItem>| {
+            videos
+                .into_iter()
+                .map(|item| item.video.video_id)
+                .collect::<String>()
+        };
+        let tab = ChannelTab::Videos;
+
+        assert_eq!(ids(get_videos(&conn, "first-channel", tab)?), "abef");
+        assert_eq!(ids(get_latest_videos(&conn, &[], tab)?), "abcdef");
+        assert_eq!(ids(get_latest_videos(&conn, &["tag"], tab)?), "abcdef");
+
+        Ok(())
+    }
+
+    #[test]
     fn backup_name_collision_uses_the_next_number() -> Result<()> {
         let directory = tempdir()?;
         let base_path = directory
@@ -1482,9 +1562,9 @@ mod tests {
     fn multi_step_downgrade_reaches_target_and_creates_one_backup() -> Result<()> {
         let directory = tempdir()?;
         let database_path = directory.path().join("videos.db");
-        create_schema_four_database(&database_path)?;
+        create_schema_five_database(&database_path)?;
 
-        let backup_path = assert_downgraded(downgrade_database(&database_path, Some(1))?, 4, 1);
+        let backup_path = assert_downgraded(downgrade_database(&database_path, Some(1))?, 5, 1);
 
         let conn = Connection::open(&database_path)?;
         assert_eq!(user_version(&conn)?, 1);
@@ -1523,12 +1603,12 @@ mod tests {
     fn downgraded_database_can_be_migrated_forward_again() -> Result<()> {
         let directory = tempdir()?;
         let database_path = directory.path().join("videos.db");
-        create_schema_four_database(&database_path)?;
+        create_schema_five_database(&database_path)?;
 
-        assert_downgraded(downgrade_database(&database_path, Some(1))?, 4, 1);
+        assert_downgraded(downgrade_database(&database_path, Some(1))?, 5, 1);
 
         let conn = open_db(&database_path)?;
-        assert_eq!(user_version(&conn)?, 4);
+        assert_eq!(user_version(&conn)?, LATEST_USER_VERSION);
         assert!(conn.query_row(
             "SELECT watched FROM video_state WHERE video_id = ?1",
             [VIDEO_ID],
@@ -1573,9 +1653,8 @@ mod tests {
         assert!(downgrade_database(&older_database_path, Some(3)).is_err());
 
         let future_database_path = directory.path().join("future.db");
-        create_schema_four_database(&future_database_path)?;
-        let conn = Connection::open(&future_database_path)?;
-        conn.pragma_update(None, "user_version", 5)?;
+        let conn = open_db(&future_database_path)?;
+        conn.pragma_update(None, "user_version", LATEST_USER_VERSION + 1)?;
         assert!(downgrade_database(&future_database_path, Some(3)).is_err());
 
         assert!(completed_backups(directory.path())?.is_empty());

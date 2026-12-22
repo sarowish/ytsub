@@ -278,6 +278,7 @@ Omit `--to` to move down one schema version, or specify a schema to downgrade di
 
 | Target schema | Compatible ytsub versions  |
 | ------------- | -------------------------- |
+| `4`           | v0.11.x                    |
 | `3`           | v0.7.0–v0.10.0             |
 | `2`           | v0.3.0–v0.6.0              |
 | `1`           | v0.1.x–v0.2.0              |
@@ -287,6 +288,7 @@ older schema cannot represent is removed from the active database but remains in
 
 | Migration | Information removed from the active database |
 | --------- | -------------------------------------------- |
+| 5 → 4     | None                                         |
 | 4 → 3     | Saved playback positions                     |
 | 3 → 2     | Video tab and members-only state             |
 | 2 → 1     | Channel refresh timestamps                   |
