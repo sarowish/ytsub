@@ -437,7 +437,7 @@ impl Local {
     }
 
     pub async fn post_browse(&self, items: &[(&str, &str)]) -> Result<Value> {
-        let url = "https://www.youtube.com/youtubei/v1/browse?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+        let url = "https://www.youtube.com/youtubei/v1/browse?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false";
 
         let mut data = InnertubeClient::Web.get();
         let map = data.as_object_mut().unwrap();
