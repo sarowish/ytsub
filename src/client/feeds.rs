@@ -6,9 +6,9 @@ use crate::{
     emit_msg,
 };
 use anyhow::Result;
-use futures_util::{StreamExt, future::try_join_all};
-use std::{collections::HashSet, time::Instant};
-use tokio::sync::oneshot;
+use futures_util::{Stream, StreamExt, future::try_join_all, stream};
+use std::{collections::HashSet, pin::pin, sync::Arc, time::Instant};
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 pub async fn subscribe_to_channel(mut instance: Box<dyn Api>, input: String) -> Result<()> {
     let res = instance.resolve_channel_id(&input).await;
@@ -48,13 +48,27 @@ pub async fn subscribe_to_channel(mut instance: Box<dyn Api>, input: String) -> 
     Ok(())
 }
 
+/// Yields the channels in order, each once the limit of the API allows fetching it.
+/// The permit has to be held until the channel is fetched.
+fn wait_for_permits(
+    instance: &dyn Api,
+    channel_ids: Vec<String>,
+) -> impl Stream<Item = (String, OwnedSemaphorePermit)> + use<> {
+    let permits = instance.channel_permits();
+
+    stream::iter(channel_ids).then(move |id| {
+        let permits = Arc::clone(&permits);
+        async move { (id, permits.acquire_owned().await.unwrap()) }
+    })
+}
+
 pub async fn import_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) -> Result<()> {
     let start = Instant::now();
     let (mut fetched, total) = (0, channel_ids.len());
 
     emit_msg!(perm, format!("Subscribing to channels: {fetched}/{total}"));
 
-    let streams = futures_util::stream::iter(channel_ids).map(|id| {
+    let streams = wait_for_permits(&*instance, channel_ids).map(|(id, permit)| {
         let mut instance = dyn_clone::clone_box(&*instance);
 
         TX.send(ClientRequest::SetImportState(
@@ -64,6 +78,7 @@ pub async fn import_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) -
         .unwrap();
 
         tokio::spawn(async move {
+            let _permit = permit;
             let feed = if total > CONFIG.rss_threshold {
                 instance.get_rss_feed_of_channel(&id)
             } else {
@@ -74,7 +89,8 @@ pub async fn import_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) -
         })
     });
 
-    let mut buffered = streams.buffer_unordered(num_cpus::get());
+    // The permits already limit how many channels are fetched at the same time.
+    let mut buffered = pin!(streams.buffer_unordered(usize::MAX));
     let mut additions = Vec::with_capacity(total);
 
     while let Some(Ok((feed, id))) = buffered.next().await {
@@ -123,7 +139,7 @@ pub async fn refresh_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) 
         emit_msg!(perm, format!("Refreshing channels: {fetched}/{total}"));
     }
 
-    let streams = futures_util::stream::iter(channel_ids).map(|id| {
+    let streams = wait_for_permits(&*instance, channel_ids).map(|(id, permit)| {
         let mut instance = dyn_clone::clone_box(&*instance);
 
         TX.send(ClientRequest::SetRefreshState(
@@ -133,6 +149,7 @@ pub async fn refresh_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) 
         .unwrap();
 
         tokio::spawn(async move {
+            let _permit = permit;
             let feed = if total > CONFIG.rss_threshold {
                 instance.get_rss_feed_of_channel(&id)
             } else {
@@ -143,7 +160,8 @@ pub async fn refresh_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) 
         })
     });
 
-    let mut buffered = streams.buffer_unordered(num_cpus::get());
+    // The permits already limit how many channels are fetched at the same time.
+    let mut buffered = pin!(streams.buffer_unordered(usize::MAX));
     let mut saves = Vec::with_capacity(total);
 
     while let Some(Ok((feed, id))) = buffered.next().await {
@@ -217,4 +235,107 @@ pub async fn get_video_title(local: Local, video_id: &str) -> Result<()> {
     TX.send(ClientRequest::UpdateTitle(video_id.to_owned(), title))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::{ChannelFeed, VideoInfo},
+        stream_formats::Formats,
+    };
+    use anyhow::bail;
+    use async_trait::async_trait;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::sync::{Semaphore, mpsc};
+
+    /// Counts how many channels are fetched at the same time.
+    #[derive(Clone)]
+    struct FakeApi {
+        permits: Arc<Semaphore>,
+        running: Arc<AtomicUsize>,
+        most_running: Arc<AtomicUsize>,
+    }
+
+    impl FakeApi {
+        async fn fetch_channel(&self) -> Result<ChannelFeed> {
+            let running = self.running.fetch_add(1, Ordering::Relaxed) + 1;
+            self.most_running.fetch_max(running, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.running.fetch_sub(1, Ordering::Relaxed);
+
+            bail!("there is nothing to fetch")
+        }
+    }
+
+    #[async_trait]
+    impl Api for FakeApi {
+        fn channel_permits(&self) -> Arc<Semaphore> {
+            Arc::clone(&self.permits)
+        }
+
+        async fn get_videos_for_the_first_time(&mut self, _: &str) -> Result<ChannelFeed> {
+            self.fetch_channel().await
+        }
+
+        async fn get_videos_of_channel(&mut self, _: &str) -> Result<ChannelFeed> {
+            self.fetch_channel().await
+        }
+
+        async fn get_rss_feed_of_channel(&self, _: &str) -> Result<ChannelFeed> {
+            unimplemented!()
+        }
+
+        async fn resolve_url(&self, _: &str) -> Result<String> {
+            unimplemented!()
+        }
+
+        async fn get_more_videos(
+            &mut self,
+            _: &str,
+            _: ChannelTab,
+            _: &HashSet<String>,
+            _: bool,
+        ) -> Result<ChannelFeed> {
+            unimplemented!()
+        }
+
+        async fn get_video_formats(&self, _: &str) -> Result<VideoInfo> {
+            unimplemented!()
+        }
+
+        async fn get_caption_paths(&self, _: &Formats) -> Vec<String> {
+            unimplemented!()
+        }
+
+        async fn get_thumbnail(&self, _: &str) -> Result<Vec<u8>> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_refreshes_and_imports_share_the_limit() -> Result<()> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        TX.init(tx);
+
+        let api = FakeApi {
+            permits: Arc::new(Semaphore::new(2)),
+            running: Arc::default(),
+            most_running: Arc::default(),
+        };
+        let channel_ids = vec![String::new(); 3];
+
+        tokio::try_join!(
+            refresh_channels(Box::new(api.clone()), channel_ids.clone()),
+            refresh_channels(Box::new(api.clone()), channel_ids.clone()),
+            import_channels(Box::new(api.clone()), channel_ids),
+        )?;
+
+        assert_eq!(api.most_running.load(Ordering::Relaxed), 2);
+
+        Ok(())
+    }
 }

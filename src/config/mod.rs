@@ -13,7 +13,7 @@ use anyhow::Result;
 use bitflags::bitflags;
 use chrono::format::StrftimeItems;
 use serde::{Deserialize, de};
-use std::{fs, path::PathBuf};
+use std::{fs, num::NonZeroUsize, path::PathBuf};
 
 const CONFIG_FILE: &str = "config.toml";
 
@@ -45,6 +45,8 @@ pub struct Config {
     pub refresh_threshold: u64,
     pub refresh_on_launch: bool,
     pub rss_threshold: usize,
+    pub local_concurrency: NonZeroUsize,
+    pub invidious_concurrency: NonZeroUsize,
     pub tick_rate: u64,
     pub request_timeout: u64,
     pub proxy: Option<String>,
@@ -147,6 +149,8 @@ impl Default for Config {
             refresh_threshold: 600,
             refresh_on_launch: true,
             rss_threshold: 9999,
+            local_concurrency: const { NonZeroUsize::new(48).unwrap() },
+            invidious_concurrency: const { NonZeroUsize::new(12).unwrap() },
             tick_rate: 10,
             request_timeout: 5,
             proxy: None,
@@ -254,5 +258,14 @@ mod tests {
     #[test]
     fn bad_date_format_caught() {
         assert!(toml::from_str::<Config>(r#"datetime_format = "%Y-%Q-%d""#).is_err());
+    }
+
+    /// With a limit of zero, refreshing would wait forever.
+    #[test]
+    fn zero_concurrency_is_rejected() {
+        for option in ["local_concurrency", "invidious_concurrency"] {
+            assert!(toml::from_str::<Config>(&format!("{option} = 1")).is_ok());
+            assert!(toml::from_str::<Config>(&format!("{option} = 0")).is_err());
+        }
     }
 }

@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{io::Write, path::PathBuf};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -70,6 +71,12 @@ pub struct Local {
     /// trusting, and the next ID is fetched ahead of time so playback
     /// doesn't wait for it.
     next_visitor_data: Arc<Mutex<Option<JoinHandle<Result<String>>>>>,
+    channel_permits: Arc<Semaphore>,
+    /// Limits how many titles are fetched at the same time.
+    ///
+    /// Channels have a separate limit, so that they don't wait behind the
+    /// titles of all the videos found so far.
+    title_permits: Arc<Semaphore>,
 }
 
 async fn fetch_visitor_data(client: Client) -> Result<String> {
@@ -380,6 +387,8 @@ impl Local {
             streams_available: false,
             continuation: None,
             next_visitor_data: Arc::default(),
+            channel_permits: super::permits(CONFIG.local_concurrency),
+            title_permits: super::permits(CONFIG.local_concurrency),
         })
     }
 
@@ -465,6 +474,7 @@ impl Local {
     }
 
     pub async fn get_original_title(&self, video_id: &str) -> Result<String> {
+        let _permit = self.title_permits.acquire().await?;
         let response = self.post_oembed(video_id).await?;
 
         let title = response
@@ -637,6 +647,10 @@ impl Local {
 
 #[async_trait]
 impl Api for Local {
+    fn channel_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.channel_permits)
+    }
+
     async fn resolve_url(&self, channel_url: &str) -> Result<String> {
         let url = "https://www.youtube.com/youtubei/v1/navigation/resolve_url";
 

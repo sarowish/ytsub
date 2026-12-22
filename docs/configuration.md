@@ -32,6 +32,8 @@ It is advisable to add only the parts you want to change instead of checking in 
 | `refresh_threshold`               | Time in seconds that needs to pass before refreshing a channel with the `refresh_channels` command.          | `600`                                       |
 | `refresh_on_launch`               | Refresh all channels on application launch.                                                                  | `true`                                      |
 | `rss_threshold`                   | Use RSS if the number of channels being refreshed or subscribed to exceeds the threshold.                    | `9999`                                      |
+| `local_concurrency`               | Maximum number of channels fetched at the same time with the Local API.                                      | `48`                                        |
+| `invidious_concurrency`           | Maximum number of channels fetched at the same time with the Invidious API.                                  | `12`                                        |
 | `tick_rate`                       | Tick rate in milliseconds. Determines how often the UI is redrawn for refresh status updates.                | `10`                                        |
 | `request_timeout`                 | Network request timeout in seconds.                                                                          | `5`                                         |
 | `proxy`                           | Proxy URL for HTTP requests made directly by ytsub.                                                          | -                                           |
@@ -77,6 +79,15 @@ It is advisable to add only the parts you want to change instead of checking in 
   newer, and with the older versions 3.50.7 and 3.44.6. Other versions have a
   [rare bug](https://www.sqlite.org/wal.html#the_wal_reset_bug) that can corrupt
   the database when two instances write at the same moment.
+- `local_concurrency` and `invidious_concurrency` apply when refreshing and
+  importing channels, including over RSS. Lower them if channels often fail to
+  refresh, for example on a slow connection. Public Invidious instances are
+  shared, so consider keeping `invidious_concurrency` low unless you host the
+  instance yourself.
+- `local_concurrency` also limits how many original titles are fetched at the
+  same time for new videos, which always happens through the Local API. Titles
+  are counted separately from channels, so there can be up to twice as many
+  requests at once.
 - The options from `subtitle_languages` to `chapters` only apply when playing
   stream formats (`play_from_formats` command).
 - VLC and mpv with `mpv_video_ipc = false` do not support TUI playback controls,

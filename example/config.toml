@@ -7,6 +7,8 @@ api = "local"
 refresh_threshold = 600
 refresh_on_launch = true
 rss_threshold = 9999
+local_concurrency = 48
+invidious_concurrency = 12
 tick_rate = 10
 request_timeout = 5
 # the commented out options below are `None` by default

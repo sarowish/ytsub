@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Add `wrap_list_navigation` to control whether navigation wraps between the first and last list items.
 - Add `clear_progress` command, bound to `M` by default, to clear the selected video's saved playback progress.
+- Add `local_concurrency` (default 48) and `invidious_concurrency` (default 12) to configure how many channels are refreshed or imported at once, instead of using the number of CPU threads.
 
 ### Changed
 - Reduce UI stalls while refreshing by using SQLite's write-ahead logging for the database.

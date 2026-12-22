@@ -12,7 +12,15 @@ use dyn_clone::DynClone;
 use regex_lite::Regex;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashSet, fmt::Display, io::Write, path::PathBuf, sync::LazyLock};
+use std::{
+    collections::HashSet,
+    fmt::Display,
+    io::Write,
+    num::NonZeroUsize,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
+use tokio::sync::Semaphore;
 
 #[derive(Default)]
 pub struct ChannelFeed {
@@ -450,8 +458,16 @@ fn load_more_progress_msg(get_all: bool, page: usize) -> String {
     format!("Loading {load_modifier} videos: page {page}")
 }
 
+/// Creates a semaphore with a permit for each operation that can run at the same time.
+fn permits(limit: NonZeroUsize) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS)))
+}
+
 #[async_trait]
 pub trait Api: Sync + Send + DynClone {
+    /// Limits how many channels are fetched at the same time. Clones share the permits.
+    fn channel_permits(&self) -> Arc<Semaphore>;
+
     async fn resolve_channel_id(&self, input: &str) -> Result<String> {
         if let Some((rest, channel_id)) = input.rsplit_once('/') {
             if let Some((_, path)) = rest.rsplit_once('/')

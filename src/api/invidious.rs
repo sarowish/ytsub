@@ -10,6 +10,8 @@ use rand::prelude::*;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 const API_BACKEND: ApiBackend = ApiBackend::Invidious;
 
@@ -76,6 +78,7 @@ pub struct Instance {
     pub domain: String,
     client: Client,
     continuation: Option<String>,
+    channel_permits: Arc<Semaphore>,
 }
 
 impl Instance {
@@ -87,6 +90,7 @@ impl Instance {
             domain,
             client: http::client()?,
             continuation: None,
+            channel_permits: super::permits(CONFIG.invidious_concurrency),
         })
     }
 
@@ -125,6 +129,10 @@ impl Instance {
 
 #[async_trait]
 impl Api for Instance {
+    fn channel_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.channel_permits)
+    }
+
     async fn resolve_url(&self, channel_url: &str) -> Result<String> {
         let url = format!("{}/api/v1/resolveurl", self.domain);
         let response = self
