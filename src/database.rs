@@ -3,20 +3,142 @@ use crate::{
     utils,
     video::{Video, VideoListItem},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 use std::{
     fs::{self, OpenOptions},
     ops::RangeInclusive,
     path::{Path, PathBuf},
 };
+use url::Url;
 
 const LATEST_USER_VERSION: u8 = 4;
 const MIN_DOWNGRADE_USER_VERSION: u8 = 1;
 
 fn user_version(conn: &Connection) -> Result<u8> {
     Ok(conn.pragma_query_value(None, "user_version", |value| value.get(0))?)
+}
+
+/// Opens a connection that can write to the database if the file allows it.
+///
+/// WAL mode needs shared memory, which some network filesystems don't provide.
+/// A database that is in WAL mode on such a filesystem can't be written, so it
+/// is switched back to a rollback journal.
+///
+/// Reading a database in WAL mode needs to create files next to it. If its
+/// directory is read-only, it is opened without them.
+fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let mut conn = Connection::open_with_flags(path, flags)?;
+
+    if is_write_blocked(&conn) {
+        // SQLite only leaves WAL mode without shared memory on a connection that
+        // hasn't accessed the database yet.
+        drop(conn);
+
+        // This also fails if the file or its directory is read-only. Reading may still
+        // work then, so any real problem is left for the first query to report.
+        let _ = disable_wal(path, flags);
+        conn = Connection::open_with_flags(path, flags)?;
+
+        if is_read_blocked(&conn)
+            && let Ok(immutable_conn) = open_immutable(path)
+        {
+            conn = immutable_conn;
+        }
+    }
+
+    conn.pragma_update(None, "foreign_keys", "on")?;
+
+    Ok(conn)
+}
+
+/// Checks whether SQLite can't read the database because it can't create the files
+/// that WAL mode needs next to it.
+fn is_read_blocked(conn: &Connection) -> bool {
+    conn.pragma_query_value(None, "user_version", |_| Ok(()))
+        .is_err_and(|error| {
+            matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::ReadOnly | ErrorCode::CannotOpen)
+            )
+        })
+}
+
+/// Checks whether writing fails for another reason than a busy database, without
+/// changing anything.
+fn is_write_blocked(conn: &Connection) -> bool {
+    conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+        .is_err_and(|error| {
+            matches!(
+                error.sqlite_error_code(),
+                Some(
+                    ErrorCode::ReadOnly
+                        | ErrorCode::CannotOpen
+                        | ErrorCode::SystemIoFailure
+                        | ErrorCode::FileLockingProtocolFailed
+                )
+            )
+        })
+}
+
+/// Opens the database for reading without creating any files next to it.
+///
+/// SQLite then ignores the `-wal` file, so this fails if that file has changes that
+/// aren't in the database file yet.
+fn open_immutable(path: &Path) -> Result<Connection> {
+    let mut wal_path = path.as_os_str().to_owned();
+    wal_path.push("-wal");
+    ensure!(
+        !fs::exists(&wal_path)? || fs::metadata(&wal_path)?.len() == 0,
+        "the `-wal` file has unsaved changes"
+    );
+
+    let mut url = Url::from_file_path(std::path::absolute(path)?)
+        .map_err(|()| anyhow!("the database path can't be converted to a URL"))?;
+    url.set_query(Some("immutable=1"));
+
+    Ok(Connection::open_with_flags(
+        url.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?)
+}
+
+/// Switches the database to WAL mode, or leaves it as it is where WAL doesn't
+/// work.
+fn enable_wal(conn: Connection, path: &Path) -> rusqlite::Result<Connection> {
+    let journal_mode = set_pragma(&conn, "journal_mode", "wal");
+
+    // Where WAL doesn't work, the switch above can still report success, and
+    // only writing fails.
+    if is_write_blocked(&conn) {
+        drop(conn);
+        return connect(path, OpenFlags::default());
+    }
+
+    // `NORMAL` syncs to disk less often than the default. This can't corrupt the
+    // database in WAL mode, but it can with a rollback journal.
+    if journal_mode.is_ok_and(|mode| mode == "wal") {
+        conn.pragma_update(None, "synchronous", "normal")?;
+    }
+
+    Ok(conn)
+}
+
+fn disable_wal(path: &Path, flags: OpenFlags) -> rusqlite::Result<()> {
+    let conn = Connection::open_with_flags(path, flags)?;
+
+    // With an exclusive lock, SQLite doesn't need shared memory. Closing the
+    // connection releases the lock.
+    set_pragma(&conn, "locking_mode", "exclusive")?;
+    set_pragma(&conn, "journal_mode", "delete")?;
+
+    Ok(())
+}
+
+/// Sets a pragma that responds with the resulting value, and returns that value.
+fn set_pragma(conn: &Connection, name: &str, value: &str) -> rusqlite::Result<String> {
+    conn.pragma_update_and_check(None, name, value, |row| row.get(0))
 }
 
 pub fn open_db(path: &Path) -> Result<Connection> {
@@ -29,9 +151,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         }
     };
 
-    let mut conn = Connection::open(path)?;
-
-    conn.pragma_update(None, "foreign_keys", "on")?;
+    let mut conn = connect(path, OpenFlags::default())?;
 
     let current_user_version = user_version(&conn)?;
 
@@ -43,7 +163,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         apply_up_migration(&mut conn, i)?;
     }
 
-    Ok(conn)
+    Ok(enable_wal(conn, path)?)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -69,14 +189,12 @@ pub fn downgrade_database(path: &Path, target_version: Option<u8>) -> Result<Dow
     }
 
     let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
-    let mut conn = Connection::open_with_flags(path, flags).with_context(|| {
+    let mut conn = connect(path, flags).with_context(|| {
         format!(
             "failed to open database for downgrade at {}",
             path.display()
         )
     })?;
-
-    conn.pragma_update(None, "foreign_keys", "on")?;
 
     let current_version = user_version(&conn)?;
 
@@ -879,10 +997,10 @@ pub fn update_channels_of_tag(
 mod tests {
     use super::{
         DowngradeOutcome, LATEST_USER_VERSION, apply_up_migration, backup_db, downgrade_database,
-        open_db, reserve_backup_paths, user_version,
+        get_channels, open_db, reserve_backup_paths, user_version,
     };
     use anyhow::Result;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, types::FromSql};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -891,6 +1009,9 @@ mod tests {
 
     const VIDEO_ID: &str = "test-video";
     const UNWATCHED_VIDEO_ID: &str = "unwatched-video";
+
+    const SYNCHRONOUS_NORMAL: u8 = 1;
+    const SYNCHRONOUS_FULL: u8 = 2;
 
     fn completed_backups(directory: &Path) -> Result<Vec<PathBuf>> {
         let mut backups = fs::read_dir(directory)?
@@ -1063,6 +1184,7 @@ mod tests {
 
         let backup = Connection::open(&backups[0])?;
         assert_eq!(user_version(&backup)?, 3);
+        assert_eq!(pragma::<String>(&backup, "journal_mode")?, "delete");
         assert_eq!(
             backup.query_row(
                 "SELECT COUNT(*) FROM watched WHERE video_id = ?1",
@@ -1071,6 +1193,140 @@ mod tests {
             )?,
             1
         );
+
+        Ok(())
+    }
+
+    fn pragma<T: FromSql>(conn: &Connection, name: &str) -> Result<T> {
+        Ok(conn.pragma_query_value(None, name, |row| row.get(0))?)
+    }
+
+    fn add_test_channel(conn: &Connection, channel_id: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO channels (channel_id, channel_name) VALUES (?1, 'Test')",
+            [channel_id],
+        )?;
+
+        Ok(())
+    }
+
+    /// Makes a file or directory read-only, and returns its previous permissions.
+    fn set_read_only(path: &Path) -> Result<fs::Permissions> {
+        let previous = fs::metadata(path)?.permissions();
+        let mut read_only = previous.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(path, read_only)?;
+
+        Ok(previous)
+    }
+
+    #[test]
+    fn databases_are_switched_to_wal() -> Result<()> {
+        let directory = tempdir()?;
+        let database_path = directory.path().join("videos.db");
+        create_schema_three_database(&database_path)?;
+
+        let conn = open_db(&database_path)?;
+        assert_eq!(pragma::<String>(&conn, "journal_mode")?, "wal");
+        assert_eq!(pragma::<u8>(&conn, "synchronous")?, SYNCHRONOUS_NORMAL);
+
+        Ok(())
+    }
+
+    #[test]
+    fn databases_stay_writable_where_wal_does_not_work() -> Result<()> {
+        for already_in_wal_mode in [false, true] {
+            let directory = tempdir()?;
+            let database_path = directory.path().join("videos.db");
+
+            if already_in_wal_mode {
+                drop(open_db(&database_path)?);
+            } else {
+                create_schema_three_database(&database_path)?;
+            }
+
+            // WAL needs a shared-memory file at this path.
+            let shared_memory_path = directory.path().join("videos.db-shm");
+            // Some SQLite builds keep the file after the database is closed.
+            let _ = fs::remove_file(&shared_memory_path);
+            fs::create_dir(&shared_memory_path)?;
+
+            let conn = open_db(&database_path)?;
+            assert_eq!(pragma::<String>(&conn, "journal_mode")?, "delete");
+            assert_eq!(pragma::<u8>(&conn, "synchronous")?, SYNCHRONOUS_FULL);
+            add_test_channel(&conn, "first-connection")?;
+
+            let other_conn = Connection::open(&database_path)?;
+            add_test_channel(&other_conn, "second-connection")?;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_databases_can_be_read() -> Result<()> {
+        for in_wal_mode in [false, true] {
+            for read_only_directory in [false, true] {
+                let directory = tempdir()?;
+                // These characters have a special meaning in the URIs SQLite accepts.
+                let directory_path = directory.path().join("a%20b#c");
+                let database_path = directory_path.join("videos.db");
+                fs::create_dir(&directory_path)?;
+
+                let mut conn = if in_wal_mode {
+                    open_db(&database_path)?
+                } else {
+                    Connection::open(&database_path)?
+                };
+                for version in user_version(&conn)?..LATEST_USER_VERSION {
+                    apply_up_migration(&mut conn, version)?;
+                }
+                add_test_channel(&conn, "test-channel")?;
+                drop(conn);
+
+                let read_only_path = if read_only_directory {
+                    &directory_path
+                } else {
+                    &database_path
+                };
+                let writable = set_read_only(read_only_path)?;
+
+                let conn = open_db(&database_path)?;
+                assert_eq!(get_channels(&conn, &[])?.len(), 1);
+
+                drop(conn);
+                fs::set_permissions(read_only_path, writable)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn unsaved_changes_of_a_read_only_database_are_not_ignored() -> Result<()> {
+        let directory = tempdir()?;
+        let original_path = directory.path().join("videos.db");
+        let copy_directory = directory.path().join("copy");
+        let copy_path = copy_directory.join("videos.db");
+        let copy_wal_path = copy_directory.join("videos.db-wal");
+        fs::create_dir(&copy_directory)?;
+
+        // The changes stay in the `-wal` file while the connection is open.
+        let conn = open_db(&original_path)?;
+        conn.pragma_update(None, "wal_checkpoint", "truncate")?;
+        add_test_channel(&conn, "test-channel")?;
+        fs::copy(&original_path, &copy_path)?;
+        fs::copy(directory.path().join("videos.db-wal"), &copy_wal_path)?;
+
+        let paths = [copy_path.as_path(), &copy_wal_path, &copy_directory];
+        let writable = paths.map(set_read_only);
+        let channels = open_db(&copy_path).and_then(|conn| get_channels(&conn, &[]));
+        for (path, permissions) in paths.iter().zip(writable).rev() {
+            fs::set_permissions(path, permissions?)?;
+        }
+
+        // Directories can't be made read-only on Windows, so opening may work there.
+        assert!(channels.is_err() || channels.is_ok_and(|channels| channels.len() == 1));
 
         Ok(())
     }

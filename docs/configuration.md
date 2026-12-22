@@ -69,6 +69,14 @@ It is advisable to add only the parts you want to change instead of checking in 
 
 ### Notes
 
+- Close ytsub before copying, moving, or syncing the `database` file. While
+  ytsub is running, recent changes may only be in the `-wal` file next to it. If
+  that file is still there after a crash, keep it together with the database.
+- Don't open the same `database` on two computers at once, since this can corrupt
+  it. Running several instances on one computer is safe with SQLite 3.51.3 or
+  newer, and with the older versions 3.50.7 and 3.44.6. Other versions have a
+  [rare bug](https://www.sqlite.org/wal.html#the_wal_reset_bug) that can corrupt
+  the database when two instances write at the same moment.
 - The options from `subtitle_languages` to `chapters` only apply when playing
   stream formats (`play_from_formats` command).
 - VLC and mpv with `mpv_video_ipc = false` do not support TUI playback controls,
