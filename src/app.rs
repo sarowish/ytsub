@@ -170,7 +170,9 @@ impl App {
         self.search_list_mut(self.search_target?)
     }
 
-    pub fn add_channel(&mut self, channel_feed: ChannelFeed) {
+    /// Subscribes to the channel and saves its videos. Returns whether the channel was
+    /// added, even if its videos couldn't be saved.
+    pub fn add_channel(&mut self, channel_feed: ChannelFeed) -> bool {
         let channel_id = channel_feed.channel_id.clone().unwrap();
         let channel = Channel::new(
             channel_id.clone(),
@@ -180,7 +182,7 @@ impl App {
 
         if let Err(e) = database::create_channel(&self.conn, &channel) {
             self.set_error_message(&e.to_string());
-            return;
+            return false;
         }
 
         if self.channels.update_items(|items| items.push(channel)) {
@@ -188,6 +190,8 @@ impl App {
         }
 
         self.finish_channel_refresh(&channel_id, channel_feed);
+
+        true
     }
 
     /// Saves the videos fetched for a channel, then marks the channel as refreshed, or
@@ -1184,9 +1188,13 @@ impl App {
         }
         .with_context(|| "Failed to import")?;
 
+        let mut seen_ids = HashSet::new();
         import_state = import_state
             .into_iter()
-            .filter(|entry| self.channels.find_by_id(&entry.channel_id).is_none())
+            .filter(|entry| {
+                self.channels.find_by_id(&entry.channel_id).is_none()
+                    && seen_ids.insert(entry.channel_id.clone())
+            })
             .collect::<Vec<ImportItem>>();
 
         if import_state.is_empty() {
@@ -1212,6 +1220,35 @@ impl App {
         }
 
         self.import_channels();
+    }
+
+    /// Subscribes to an imported channel. Removes it from the import list, or marks it
+    /// as failed there if it couldn't be added. Returns whether it was added.
+    pub fn finish_channel_import(&mut self, channel_id: &str, channel_feed: ChannelFeed) -> bool {
+        let added = self.add_channel(channel_feed);
+
+        let import_state = if added {
+            RefreshState::Completed
+        } else {
+            RefreshState::Failed
+        };
+        self.set_channel_import_state(channel_id, import_state);
+
+        added
+    }
+
+    /// Updates the state of a channel in the import list. Completed channels are
+    /// removed from the list.
+    pub fn set_channel_import_state(&mut self, channel_id: &str, state: RefreshState) {
+        let idx = self.import_state.find_by_id(channel_id).unwrap();
+
+        self.import_state.update_items(|items| {
+            items[idx].sub_state = state;
+
+            if matches!(state, RefreshState::Completed) {
+                items.remove(idx);
+            }
+        });
     }
 
     pub fn export_subscriptions(&self, path: &Path, format: import::Format) -> Result<()> {
@@ -1629,12 +1666,13 @@ mod tests {
         api::ChannelFeed,
         channel::{ChannelTab, HideVideos, RefreshState},
         client::ClientRequest,
-        database, handle_event,
+        database, handle_event, import,
         list::ListItem,
         video::{FetchedVideo, Video},
     };
     use anyhow::Result;
-    use std::path::Path;
+    use std::{fs, path::Path};
+    use tempfile::tempdir;
     use tokio::sync::{
         mpsc::{self, UnboundedReceiver},
         oneshot,
@@ -1792,6 +1830,53 @@ mod tests {
         assert!(finish_refresh(&mut app)?);
         assert!(!is_failed(&app));
         assert!(saved_refresh_time(&app)?.is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn imported_channels_stay_in_the_list_until_they_are_added() -> Result<()> {
+        let (mut app, _io_rx) = test_app()?;
+        let directory = tempdir()?;
+        let path = directory.path().join("subscriptions.csv");
+        fs::write(
+            &path,
+            "Channel Id,Channel Url,Channel Title\n\
+            good,,Good\n\
+            bad,,Bad\n\
+            good,,Good\n",
+        )?;
+
+        let listed_ids = |app: &App| {
+            app.import_state
+                .items()
+                .iter()
+                .map(|item| item.channel_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        app.select_channels_to_import(&path, import::Format::YoutubeCsv)?;
+        assert_eq!(listed_ids(&app), ["good", "bad"]);
+
+        app.conn.execute_batch(
+            "
+            CREATE TRIGGER reject_bad BEFORE INSERT ON channels WHEN NEW.channel_id = 'bad'
+            BEGIN SELECT RAISE(ABORT, 'rejected'); END
+            ",
+        )?;
+
+        for (channel_id, expected) in [("good", true), ("bad", false)] {
+            let (added, mut reply) = oneshot::channel();
+            let request = ClientRequest::FinishChannelImport {
+                channel_id: channel_id.to_owned(),
+                feed: ChannelFeed::new(channel_id).channel_title(Some("Test".to_owned())),
+                added,
+            };
+            handle_event(request, &mut app);
+            assert_eq!(reply.try_recv()?, expected);
+        }
+
+        assert_eq!(listed_ids(&app), ["bad"]);
 
         Ok(())
     }

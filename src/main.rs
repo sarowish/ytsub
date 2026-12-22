@@ -335,20 +335,19 @@ fn reset_terminal() -> Result<()> {
 fn handle_event(event: ClientRequest, app: &mut App) {
     match event {
         ClientRequest::SetRefreshState(id, state) => app.set_channel_refresh_state(&id, state),
-        ClientRequest::SetImportState(id, state) => {
-            let idx = app.import_state.find_by_id(&id).unwrap();
-
-            app.import_state.update_items(|items| {
-                items[idx].sub_state = state;
-
-                if matches!(state, RefreshState::Completed) {
-                    items.remove(idx);
-                }
-            });
+        ClientRequest::SetImportState(id, state) => app.set_channel_import_state(&id, state),
+        ClientRequest::AddChannel(feed) => {
+            app.add_channel(feed);
         }
-        ClientRequest::AddChannel(feed) => app.add_channel(feed),
         ClientRequest::CheckChannel(id, tx) => {
             tx.send(app.channels.find_by_id(&id).is_some()).unwrap();
+        }
+        ClientRequest::FinishChannelImport {
+            channel_id,
+            feed,
+            added,
+        } => {
+            let _ = added.send(app.finish_channel_import(&channel_id, feed));
         }
         ClientRequest::FinalizeImport(imported_all) => {
             if imported_all {

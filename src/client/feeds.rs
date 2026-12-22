@@ -50,9 +50,9 @@ pub async fn subscribe_to_channel(mut instance: Box<dyn Api>, input: String) -> 
 
 pub async fn import_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) -> Result<()> {
     let start = Instant::now();
-    let (mut count, total) = (0, channel_ids.len());
+    let (mut fetched, total) = (0, channel_ids.len());
 
-    emit_msg!(perm, format!("Subscribing to channels: {count}/{total}"));
+    emit_msg!(perm, format!("Subscribing to channels: {fetched}/{total}"));
 
     let streams = futures_util::stream::iter(channel_ids).map(|id| {
         let mut instance = dyn_clone::clone_box(&*instance);
@@ -75,23 +75,34 @@ pub async fn import_channels(instance: Box<dyn Api>, channel_ids: Vec<String>) -
     });
 
     let mut buffered = streams.buffer_unordered(num_cpus::get());
+    let mut additions = Vec::with_capacity(total);
 
     while let Some(Ok((feed, id))) = buffered.next().await {
         match feed {
             Ok(feed) if feed.channel_title.is_some() => {
-                TX.send(ClientRequest::SetImportState(id, RefreshState::Completed))?;
-                TX.send(ClientRequest::AddChannel(feed))?;
-                emit_msg!(perm, format!("Subscribing to channels: {count}/{total}"));
-                count += 1;
+                let (tx, rx) = oneshot::channel();
+                TX.send(ClientRequest::FinishChannelImport {
+                    channel_id: id,
+                    feed,
+                    added: tx,
+                })?;
+                additions.push(rx);
+                fetched += 1;
+                emit_msg!(perm, format!("Subscribing to channels: {fetched}/{total}"));
             }
             _ => TX.send(ClientRequest::SetImportState(id, RefreshState::Failed))?,
         }
     }
 
+    // Waiting for the additions only now lets the remaining channels be fetched in the
+    // meantime.
+    let additions = try_join_all(additions).await?;
+    let count = additions.into_iter().filter(|added| *added).count();
+
     let elapsed = start.elapsed().as_secs_f64();
 
     match count {
-        0 => emit_msg!(error, "Failed to refresh channel"),
+        0 => emit_msg!(error, "Failed to subscribe to channels"),
         count => emit_msg!(format!(
             "Subscribed to {count} out of {total} channels in {elapsed:.2}s"
         )),

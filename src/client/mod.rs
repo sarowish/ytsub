@@ -84,6 +84,12 @@ pub enum ClientRequest {
     SetImportState(String, RefreshState),
     AddChannel(ChannelFeed),
     CheckChannel(String, Sender<bool>),
+    FinishChannelImport {
+        channel_id: String,
+        feed: ChannelFeed,
+        /// Receives whether the channel was added.
+        added: Sender<bool>,
+    },
     FinalizeImport(bool),
     FinishChannelRefresh {
         channel_id: String,
