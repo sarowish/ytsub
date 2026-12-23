@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep a video selected when the selected one gets hidden during a refresh.
 - Mark channels as failed instead of refreshed when their videos can't be saved.
 - Fix imports reporting channels as subscribed when they couldn't be saved to the database.
+- Fix a crash when confirming an import again while it is still running.
 
 ## [0.11.1] - 2026-10-22
 ### Fixed

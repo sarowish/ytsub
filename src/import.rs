@@ -169,6 +169,16 @@ pub struct ImportItem {
     pub channel_id: String,
 }
 
+impl ImportItem {
+    /// Checks whether the import of the channel is waiting or running.
+    pub const fn is_being_imported(&self) -> bool {
+        matches!(
+            self.sub_state,
+            RefreshState::ToBeRefreshed | RefreshState::Refreshing
+        )
+    }
+}
+
 impl<T: Import> From<T> for ImportItem {
     fn from(item: T) -> Self {
         Self {

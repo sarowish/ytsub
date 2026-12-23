@@ -1211,6 +1211,16 @@ impl App {
     }
 
     pub fn confirm_import(&mut self) {
+        if self
+            .import_state
+            .items()
+            .iter()
+            .any(|item| item.is_being_imported())
+        {
+            self.set_warning_message("The channels are already being imported");
+            return;
+        }
+
         self.import_state
             .update_items(|items| items.retain(|entry| entry.checked));
 
@@ -1727,6 +1737,17 @@ mod tests {
         Ok(database::get_channels(&app.conn, &[])?[0].last_refreshed)
     }
 
+    /// Fills the import list from a file with these channels.
+    fn select_channels_to_import(app: &mut App, channel_ids: &[&str]) -> Result<()> {
+        let directory = tempdir()?;
+        let path = directory.path().join("subscriptions.csv");
+        let rows = channel_ids.iter().map(|id| format!("{id},,{id}\n"));
+        let header = "Channel Id,Channel Url,Channel Title\n".to_owned();
+        fs::write(&path, header + &rows.collect::<String>())?;
+
+        app.select_channels_to_import(&path, import::Format::YoutubeCsv)
+    }
+
     #[test]
     fn a_video_stays_selected_when_the_selected_one_gets_hidden() -> Result<()> {
         let (mut app, _io_rx) = test_app()?;
@@ -1835,18 +1856,48 @@ mod tests {
     }
 
     #[test]
+    fn running_imports_are_not_started_again() -> Result<()> {
+        let (mut app, mut io_rx) = test_app()?;
+        let mut requested_ids = || {
+            std::iter::from_fn(|| io_rx.try_recv().ok())
+                .filter_map(|request| match request {
+                    IoEvent::ImportChannels(ids) => Some(ids),
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let set_state = |app: &mut App, channel_id: &str, state| {
+            handle_event(
+                ClientRequest::SetImportState(channel_id.to_owned(), state),
+                app,
+            );
+        };
+
+        select_channels_to_import(&mut app, &["a", "b"])?;
+        app.confirm_import();
+        assert_eq!(requested_ids(), ["a", "b"]);
+
+        // "b" is still waiting.
+        set_state(&mut app, "a", RefreshState::Completed);
+        app.confirm_import();
+        assert!(requested_ids().is_empty());
+
+        set_state(&mut app, "b", RefreshState::Refreshing);
+        app.confirm_import();
+        assert!(requested_ids().is_empty());
+
+        set_state(&mut app, "b", RefreshState::Failed);
+        handle_event(ClientRequest::FinalizeImport(false), &mut app);
+        app.confirm_import();
+        assert_eq!(requested_ids(), ["b"]);
+
+        Ok(())
+    }
+
+    #[test]
     fn imported_channels_stay_in_the_list_until_they_are_added() -> Result<()> {
         let (mut app, _io_rx) = test_app()?;
-        let directory = tempdir()?;
-        let path = directory.path().join("subscriptions.csv");
-        fs::write(
-            &path,
-            "Channel Id,Channel Url,Channel Title\n\
-            good,,Good\n\
-            bad,,Bad\n\
-            good,,Good\n",
-        )?;
-
         let listed_ids = |app: &App| {
             app.import_state
                 .items()
@@ -1855,7 +1906,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        app.select_channels_to_import(&path, import::Format::YoutubeCsv)?;
+        select_channels_to_import(&mut app, &["good", "bad", "good"])?;
         assert_eq!(listed_ids(&app), ["good", "bad"]);
 
         app.conn.execute_batch(
