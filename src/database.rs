@@ -166,6 +166,19 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     Ok(enable_wal(conn, path)?)
 }
 
+/// Opens an empty in-memory database with the latest schema.
+#[cfg(test)]
+pub fn open_in_memory() -> Result<Connection> {
+    let mut conn = Connection::open_in_memory()?;
+    conn.pragma_update(None, "foreign_keys", "on")?;
+
+    for version in 0..LATEST_USER_VERSION {
+        apply_up_migration(&mut conn, version)?;
+    }
+
+    Ok(conn)
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum DowngradeOutcome {
     Downgraded {

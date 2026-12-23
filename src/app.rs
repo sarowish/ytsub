@@ -1697,7 +1697,7 @@ mod tests {
         video::{FetchedVideo, Video},
     };
     use anyhow::Result;
-    use std::{fs, path::Path};
+    use std::fs;
     use tempfile::tempdir;
     use tokio::sync::{
         mpsc::{self, UnboundedReceiver},
@@ -1708,7 +1708,7 @@ mod tests {
 
     fn test_app() -> Result<(App, UnboundedReceiver<IoEvent>)> {
         let (io_tx, io_rx) = mpsc::unbounded_channel();
-        let conn = database::open_db(Path::new(":memory:"))?;
+        let conn = database::open_in_memory()?;
 
         Ok((App::with_connection(conn, io_tx), io_rx))
     }
