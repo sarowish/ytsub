@@ -58,39 +58,7 @@ pub struct App {
 
 impl App {
     pub fn new(io_tx: UnboundedSender<IoEvent>) -> Result<Self> {
-        let hide_videos = match (CONFIG.hide_watched, CONFIG.hide_members_only) {
-            (true, true) => HideVideos::all(),
-            (true, false) => HideVideos::WATCHED,
-            (false, true) => HideVideos::MEMBERS_ONLY,
-            (false, false) => HideVideos::empty(),
-        };
-        let mut app = Self {
-            emulator: None,
-            channels: SearchableList::with_items(Vec::default()),
-            tabs: Tabs::default(),
-            tags: SelectionList::default(),
-            selected: Selected::default(),
-            mode: Mode::default(),
-            conn: database::open_db(&CONFIG.database)?,
-            thumbnail: ThumbnailState::Unavailable,
-            thumbnail_clear_deadline: None,
-            message: Message::new(),
-            playback_state: PlaybackState::default(),
-            progress_tracker: ProgressTracker::default(),
-            input: Input::default(),
-            input_mode: InputMode::Normal,
-            prev_input_mode: InputMode::Normal,
-            search_target: None,
-            last_search: None,
-            new_video_ids: HashSet::default(),
-            channels_with_new_videos: HashSet::default(),
-            hide_videos,
-            io_tx,
-            help_window_state: HelpWindowState::new(),
-            import_state: SelectionList::default(),
-            channel_selection: SelectionList::default(),
-            stream_formats: Formats::default(),
-        };
+        let mut app = Self::with_connection(database::open_db(&CONFIG.database)?, io_tx);
 
         if CLAP_ARGS.contains_id("tick_rate")
             || CLAP_ARGS.contains_id("highlight_symbol")
@@ -126,6 +94,44 @@ impl App {
         );
 
         Ok(app)
+    }
+
+    /// Creates the app without loading anything from the database.
+    fn with_connection(conn: Connection, io_tx: UnboundedSender<IoEvent>) -> Self {
+        let hide_videos = match (CONFIG.hide_watched, CONFIG.hide_members_only) {
+            (true, true) => HideVideos::all(),
+            (true, false) => HideVideos::WATCHED,
+            (false, true) => HideVideos::MEMBERS_ONLY,
+            (false, false) => HideVideos::empty(),
+        };
+
+        Self {
+            emulator: None,
+            channels: SearchableList::with_items(Vec::default()),
+            tabs: Tabs::default(),
+            tags: SelectionList::default(),
+            selected: Selected::default(),
+            mode: Mode::default(),
+            conn,
+            thumbnail: ThumbnailState::Unavailable,
+            thumbnail_clear_deadline: None,
+            message: Message::new(),
+            playback_state: PlaybackState::default(),
+            progress_tracker: ProgressTracker::default(),
+            input: Input::default(),
+            input_mode: InputMode::Normal,
+            prev_input_mode: InputMode::Normal,
+            search_target: None,
+            last_search: None,
+            new_video_ids: HashSet::default(),
+            channels_with_new_videos: HashSet::default(),
+            hide_videos,
+            io_tx,
+            help_window_state: HelpWindowState::new(),
+            import_state: SelectionList::default(),
+            channel_selection: SelectionList::default(),
+            stream_formats: Formats::default(),
+        }
     }
 
     fn search_list(&self, target: SearchTarget) -> Option<&dyn SearchList> {
@@ -777,8 +783,10 @@ impl App {
 
             match id_of_current_video {
                 Some(id) => {
-                    let video_idx = tab.videos.find_by_id(&id);
-                    tab.videos.set_selected_index(video_idx);
+                    // If the video is hidden now, the list has already selected another one.
+                    if let Some(video_idx) = tab.videos.find_by_id(&id) {
+                        tab.videos.select_with_index(video_idx);
+                    }
                 }
                 None => tab.videos.select_first(),
             }
@@ -1543,5 +1551,73 @@ impl Deref for Tabs {
 impl DerefMut for Tabs {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::App;
+    use crate::{
+        IoEvent,
+        api::ChannelFeed,
+        channel::HideVideos,
+        client::ClientRequest,
+        database, handle_event,
+        list::ListItem,
+        video::{FetchedVideo, Video},
+    };
+    use anyhow::Result;
+    use std::path::Path;
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+    const CHANNEL_ID: &str = "test-channel";
+
+    fn test_app() -> Result<(App, UnboundedReceiver<IoEvent>)> {
+        let (io_tx, io_rx) = mpsc::unbounded_channel();
+        let conn = database::open_db(Path::new(":memory:"))?;
+
+        Ok((App::with_connection(conn, io_tx), io_rx))
+    }
+
+    fn test_video(video_id: &str) -> FetchedVideo {
+        FetchedVideo {
+            video: Video {
+                video_id: video_id.to_owned(),
+                title: String::new(),
+                published: 0,
+                length: None,
+                members_only: false,
+            },
+            published_text: None,
+        }
+    }
+
+    /// A feed of the test channel with these videos in the Videos tab.
+    fn test_feed(videos: Vec<FetchedVideo>) -> ChannelFeed {
+        ChannelFeed {
+            channel_title: Some("Test".to_owned()),
+            channel_id: Some(CHANNEL_ID.to_owned()),
+            videos,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_video_stays_selected_when_the_selected_one_gets_hidden() -> Result<()> {
+        let (mut app, _io_rx) = test_app()?;
+        app.hide_videos = HideVideos::MEMBERS_ONLY;
+
+        let feed = test_feed(vec![test_video("a"), test_video("b")]);
+        handle_event(ClientRequest::AddChannel(feed), &mut app);
+        assert_eq!(app.get_current_video().map(ListItem::id), Some("a"));
+
+        let mut hidden_video = test_video("a");
+        hidden_video.video.members_only = true;
+        let feed = test_feed(vec![test_video("new"), hidden_video, test_video("b")]);
+        handle_event(ClientRequest::UpdateChannel(feed), &mut app);
+
+        assert!(app.get_current_video().is_some());
+
+        Ok(())
     }
 }

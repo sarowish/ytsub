@@ -63,11 +63,18 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use ui::draw;
 
 static CLAP_ARGS: LazyLock<ArgMatches> = LazyLock::new(cli::get_matches);
-static CONFIG: LazyLock<Config> = LazyLock::new(|| match Config::new() {
-    Ok(config) => config,
-    Err(e) => {
-        eprintln!("{e:?}");
-        std::process::exit(1);
+static CONFIG: LazyLock<Config> = LazyLock::new(|| {
+    // Tests must not depend on the user's config or the test runner's arguments.
+    if cfg!(test) {
+        return Config::default();
+    }
+
+    match Config::new() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e:?}");
+            std::process::exit(1);
+        }
     }
 });
 static KEY_BINDINGS: LazyLock<&KeyBindings> = LazyLock::new(|| &CONFIG.key_bindings);
