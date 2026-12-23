@@ -1,16 +1,128 @@
+# Releases the version in Cargo.toml to crates.io and GitHub.
+#
+# To release:
+#   1. Push a commit to master that sets the version in Cargo.toml and
+#      Cargo.lock, and adds a section for it to CHANGELOG.md.
+#   2. Start this workflow on master from the Actions page.
+#
+# The crate, the GitHub release and its tag are published only after every
+# target has built and the commit's CI and Nix runs have passed. Until then, the
+# archives can only be downloaded from the workflow run. Publishing the GitHub
+# release, the last step, creates the tag.
+#
+# If a run fails:
+#   1. Re-run its failed jobs.
+#   2. If that doesn't help, look at the version's page on crates.io.
+#      - Not there: fix the problem, push, and start a new run. You can keep
+#        the same version number.
+#      - Already there: open the Releases page on GitHub and publish the draft.
 name: Continuous Deployment
 
 on:
-  push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
 
 jobs:
-  release:
-    name: Release
+  check:
+    name: Check the version
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check the branch
+        run: |
+          if [[ $GITHUB_REF != refs/heads/master ]]; then
+            echo "::error::Releases must run on master, not $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq --raw-output '.packages[0].version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check that the version isn't released
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tag=$(git ls-remote origin "refs/tags/v$VERSION")
+          if [[ -n $tag ]]; then
+            echo "::error::v$VERSION is already released"
+            exit 1
+          fi
+          .github/crate-status.sh "$VERSION" "$GITHUB_SHA"
+
+      - name: Check the release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: awk -v version="$VERSION" -f .github/release-notes.awk CHANGELOG.md
+
+  ci:
+    name: Wait for ${{ matrix.workflow }}
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        workflow: [ci.yml, nix.yml]
+    steps:
+      - name: Wait for the commit's run to pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: ${{ matrix.workflow }}
+        run: |
+          # The run may take a moment to appear after a push.
+          for _ in {1..12}; do
+            run_id=$(gh run list --workflow "$WORKFLOW" --branch master \
+              --event push --commit "$GITHUB_SHA" --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')
+            if [[ -n $run_id ]]; then break; fi
+            sleep 5
+          done
+          if [[ -z $run_id ]]; then
+            echo "::error::$WORKFLOW has no run for $GITHUB_SHA"
+            exit 1
+          fi
+
+          run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id
+          echo "Waiting for $run_url"
+          # Polling every 3 seconds, the default, could use up the token's
+          # limit of 1,000 requests per hour. The output is hidden because it
+          # repeats the whole list of jobs every time.
+          if ! gh run watch "$run_id" --exit-status --interval 30 > /dev/null; then
+            echo "::error::$WORKFLOW hasn't passed: $run_url"
+            exit 1
+          fi
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: check
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        # The publish job expects one archive for each of these targets.
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -22,14 +134,17 @@ jobs:
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-
+    env:
+      TARGET: ${{ matrix.target }}
+      # The AUR package `ytsub-bin` relies on the names of the archive and the
+      # directory inside it.
+      DIRECTORY: ytsub-${{ needs.check.outputs.version }}
+      ARCHIVE: ytsub-${{ needs.check.outputs.version }}-${{ matrix.target }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Set the release version
-        shell: bash
-        run: echo "RELEASE_VERSION=${GITHUB_REF:11}" >> $GITHUB_ENV
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -37,44 +152,162 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Prepare assets
+      - name: Package the archive
         shell: bash
         run: |
-          mkdir ytsub-${{ env.RELEASE_VERSION }}
-          cp LICENSE README.md target/${{ matrix.target }}/release/ytsub \
-            ytsub-${{ env.RELEASE_VERSION }}
-
-      - name: Package assets
-        shell: bash
-        run: |
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            7z a -tzip ytsub-${{ env.RELEASE_VERSION }}-${{ matrix.target }}.zip \
-              ytsub-${{ env.RELEASE_VERSION }}
+          mkdir "$DIRECTORY"
+          cp LICENSE README.md "target/$TARGET/release/ytsub" "$DIRECTORY"
+          if [[ $RUNNER_OS == Windows ]]; then
+            7z a -tzip "$ARCHIVE.zip" "$DIRECTORY"
           else
-            tar czvf ytsub-${{ env.RELEASE_VERSION }}-${{ matrix.target }}.tar.gz \
-              ytsub-${{ env.RELEASE_VERSION }}
+            tar czvf "$ARCHIVE.tar.gz" "$DIRECTORY"
           fi
 
-      - name: Upload
-        uses: softprops/action-gh-release@v1
+      - name: Store the archive
+        uses: actions/upload-artifact@v7
         with:
-          files: ytsub-${{ env.RELEASE_VERSION }}-${{ matrix.target }}.*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: ${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}.*
+          if-no-files-found: error
+          overwrite: true
 
-  publish-cargo:
-    name: Publish on crates.io
+  package:
+    name: Verify the crate
+    needs: check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Publish
-        run: cargo publish
+      - name: Package and compile the crate
+        run: cargo publish --dry-run --locked
+
+  # The crate is uploaded only once the draft release is complete, and the draft
+  # isn't changed after that. If the crate is public, its release is therefore
+  # either published or ready to be.
+  #
+  # This is one job because a re-run skips jobs that succeeded, even if another
+  # run has replaced their draft since.
+  publish:
+    name: Publish
+    needs: [check, ci, build, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: v${{ needs.check.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check what is already published
+        id: status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag_commit=$(git ls-remote origin "refs/tags/$TAG" | cut -f 1)
+          if [[ -n $tag_commit && $tag_commit != "$GITHUB_SHA" ]]; then
+            echo "::error::$TAG belongs to commit $tag_commit, not $GITHUB_SHA"
+            exit 1
+          fi
+
+          crate=$(.github/crate-status.sh "$VERSION" "$GITHUB_SHA")
+          release_id=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.tag_name == env.TAG and (.draft | not)) | .id')
+          if [[ -n $release_id ]]; then
+            release=published
+          else
+            release=unpublished
+          fi
+
+          echo "Crate: $crate, GitHub release: $release"
+          echo "crate=$crate" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+      # GitHub can refuse to let the token publish a release if its commit's
+      # workflow files differ from master. Find out before uploading the crate,
+      # which can't be undone.
+      - name: Check that the release can be published
+        if: steps.status.outputs.crate == 'unpublished' && steps.status.outputs.release == 'unpublished'
+        run: |
+          git fetch --depth=1 origin master
+          if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- .github/workflows; then
+            echo "::error::Workflow files have changed on master. Start a new run."
+            exit 1
+          fi
+
+      # Files for the release stay outside the repository. Cargo refuses to
+      # publish a crate from a directory with untracked files.
+      - name: Download the archives
+        if: steps.status.outputs.crate == 'unpublished' && steps.status.outputs.release == 'unpublished'
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/archives
+          merge-multiple: true
+
+      - name: Create a draft release
+        if: steps.status.outputs.crate == 'unpublished' && steps.status.outputs.release == 'unpublished'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Downloading succeeds even if some of the archives are missing.
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP/archives/ytsub-$VERSION-"*)
+          if [[ ${#archives[@]} -ne 5 ]]; then
+            echo "::error::Expected 5 archives, found ${#archives[@]}"
+            exit 1
+          fi
+
+          awk -v version="$VERSION" -f .github/release-notes.awk CHANGELOG.md \
+            > "$RUNNER_TEMP/notes.md"
+
+          # Remove drafts from earlier attempts. They are deleted by ID because
+          # deleting by tag could also match a published release.
+          gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.tag_name == env.TAG and .draft) | .id' |
+            while read -r id; do
+              gh api --method DELETE "repos/$GH_REPO/releases/$id"
+            done
+
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${archives[@]}"
+
+      # The package job has already compiled the crate. Without --no-verify, code
+      # from dependencies would run in the job that has the tokens.
+      - name: Publish the crate
+        if: steps.status.outputs.crate == 'unpublished'
+        run: cargo publish --locked --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      - name: Publish the release
+        if: steps.status.outputs.release == 'unpublished'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api --paginate "repos/$GH_REPO/releases" --jq '
+            .[]
+            | select(.tag_name == env.TAG and .draft)
+            | select(.target_commitish == env.GITHUB_SHA)
+            | .id')
+          if [[ -z $id ]]; then
+            echo "::error::There is no draft of $TAG for commit $GITHUB_SHA"
+            exit 1
+          fi
+
+          # GitHub removes the tag from the release if the request leaves it out.
+          gh api --method PATCH "repos/$GH_REPO/releases/$id" \
+            --field draft=false --raw-field tag_name="$TAG" --jq .html_url
